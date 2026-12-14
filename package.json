@@ -1,0 +1,25 @@
+{
+  "name": "deadman-switch",
+  "version": "0.1.0",
+  "description": "A private dead man's switch (inheritance) contract written in Compact for the Midnight network.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "compile": "compact compile contract/deadman.compact contract/managed/deadman",
+    "compile:fast": "compact compile --skip-zk contract/deadman.compact contract/managed/deadman",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "format": "compact format contract/deadman.compact"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.22.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

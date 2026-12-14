@@ -1,0 +1,14 @@
+{
+  "extraKnownMarketplaces": {
+    "midnight-expert": {
+      "source": {
+        "source": "github",
+        "repo": "midnightntwrk/midnight-expert"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "compact-core@midnight-expert": true,
+    "compact-examples@midnight-expert": true
+  }
+}

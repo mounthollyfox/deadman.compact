@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      COMPACTC_VERSION: "0.37.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Compact compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "compactc-v${COMPACTC_VERSION}" -R midnightntwrk/compact \
+            -p "compactc_v${COMPACTC_VERSION}_x86_64-unknown-linux-musl.zip" -O compactc.zip
+          mkdir -p "$HOME/compactc" && unzip -q compactc.zip -d "$HOME/compactc"
+          echo "$HOME/compactc" >> "$GITHUB_PATH"
+
+      - name: Compile contract
+        run: compactc contract/deadman.compact contract/managed/deadman
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

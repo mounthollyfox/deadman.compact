@@ -1,0 +1,196 @@
+// Dead Man's Switch — a private inheritance switch on Midnight.
+//
+// The owner must "check in" before a public deadline. If they stop checking in,
+// anyone may trigger the switch once the deadline passes. After a grace period
+// (during which the owner can still revive the switch), the beneficiary can
+// claim it. The beneficiary's identity stays hidden behind a commitment until
+// the moment they claim.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+pragma language_version >= 0.29;
+
+import CompactStandardLibrary;
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export enum SwitchState {
+  armed,
+  triggered,
+  claimed,
+  cancelled
+}
+
+// ---------------------------------------------------------------------------
+// Public ledger state
+// ---------------------------------------------------------------------------
+
+// Hash-derived public key of the current owner (never the raw secret).
+export ledger owner: Bytes<32>;
+
+// Seconds the owner may stay silent before the switch can be triggered.
+export sealed ledger heartbeatInterval: Uint<64>;
+
+// Seconds between trigger and the earliest possible claim. The owner can
+// revive the switch during this window.
+export sealed ledger gracePeriod: Uint<64>;
+
+// Unix time (seconds) by which the owner must check in.
+export ledger deadline: Uint<64>;
+
+// Unix time (seconds) after which a triggered switch may be claimed.
+export ledger claimableAt: Uint<64>;
+
+// persistentCommit(beneficiaryPublicKey, salt). Hides who the beneficiary is.
+export ledger beneficiaryCommitment: Bytes<32>;
+
+// Opaque reference to an off-chain payload (e.g. the hash or CID of an
+// encrypted letter, key share or instructions) the beneficiary inherits.
+export ledger legacyRef: Bytes<32>;
+
+export ledger state: SwitchState;
+
+// Number of successful check-ins (a public liveness signal).
+export ledger heartbeats: Counter;
+
+// Number of times a triggered switch was revived by the owner.
+export ledger revivals: Counter;
+
+// Public key of the beneficiary, revealed only when they claim.
+export ledger heir: Maybe<Bytes<32>>;
+
+// ---------------------------------------------------------------------------
+// Witnesses (implemented off-chain in TypeScript, see witnesses.ts)
+// ---------------------------------------------------------------------------
+
+// The caller's 32-byte secret key. Never leaves the caller's machine.
+witness localSecretKey(): Bytes<32>;
+
+// The salt the owner used when committing to the beneficiary. Shared with
+// the beneficiary off-chain.
+witness beneficiarySalt(): Bytes<32>;
+
+// ---------------------------------------------------------------------------
+// Pure helpers (also exported to TypeScript as pureCircuits)
+// ---------------------------------------------------------------------------
+
+export pure circuit publicKey(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "deadman-switch:pk:v1"), sk]);
+}
+
+export pure circuit commitBeneficiary(pk: Bytes<32>, salt: Bytes<32>): Bytes<32> {
+  return persistentCommit<Bytes<32>>(pk, salt);
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+circuit assertOwner(): [] {
+  assert(disclose(publicKey(localSecretKey()) == owner), "Caller is not the owner");
+}
+
+// `now` is caller-supplied but must lie within [blockTime - 1h, blockTime],
+// so a check-in cannot push the deadline into the future beyond one interval.
+circuit assertRecent(now: Uint<64>): [] {
+  assert(blockTimeGte(now), "Timestamp is in the future");
+  assert(blockTimeLt((now + 3600) as Uint<64>), "Timestamp is too old");
+}
+
+circuit resetDeadline(now: Uint<64>): [] {
+  assertRecent(now);
+  deadline = (now + heartbeatInterval) as Uint<64>;
+}
+
+// ---------------------------------------------------------------------------
+// Constructor
+// ---------------------------------------------------------------------------
+
+constructor(interval: Uint<64>,
+            grace: Uint<64>,
+            beneficiary: Bytes<32>,
+            legacy: Bytes<32>,
+            now: Uint<64>
+            ) {
+  assert(interval > 0, "Heartbeat interval must be positive");
+  owner = disclose(publicKey(localSecretKey()));
+  heartbeatInterval = disclose(interval);
+  gracePeriod = disclose(grace);
+  beneficiaryCommitment = disclose(beneficiary);
+  legacyRef = disclose(legacy);
+  deadline = disclose((now + interval) as Uint<64>);
+  claimableAt = 0;
+  state = SwitchState.armed;
+  heir = none<Bytes<32>>();
+}
+
+// ---------------------------------------------------------------------------
+// Owner circuits
+// ---------------------------------------------------------------------------
+
+// Proof of life. Pushes the deadline to `now + heartbeatInterval`. Also
+// revives a switch that was triggered but whose grace period is still running.
+export circuit checkIn(now: Uint<64>): [] {
+  assertOwner();
+  if (state == SwitchState.triggered) {
+    assert(blockTimeLt(claimableAt), "Grace period is over");
+    state = SwitchState.armed;
+    claimableAt = 0;
+    revivals.increment(1);
+  }
+  assert(state == SwitchState.armed, "Switch is not armed");
+  resetDeadline(disclose(now));
+  heartbeats.increment(1);
+}
+
+// Replace the beneficiary (commitment computed off-chain with a fresh salt).
+export circuit setBeneficiary(newCommitment: Bytes<32>): [] {
+  assertOwner();
+  assert(state == SwitchState.armed, "Switch is not armed");
+  beneficiaryCommitment = disclose(newCommitment);
+}
+
+// Point to a new off-chain legacy payload.
+export circuit setLegacy(newRef: Bytes<32>): [] {
+  assertOwner();
+  assert(state == SwitchState.armed, "Switch is not armed");
+  legacyRef = disclose(newRef);
+}
+
+// Permanently disarm the switch.
+export circuit cancel(): [] {
+  assertOwner();
+  assert(state == SwitchState.armed || state == SwitchState.triggered,
+         "Switch is already finalised"
+         );
+  state = SwitchState.cancelled;
+}
+
+// ---------------------------------------------------------------------------
+// Public circuits
+// ---------------------------------------------------------------------------
+
+// Anyone may trigger the switch once the owner has missed the deadline.
+export circuit trigger(): [] {
+  assert(state == SwitchState.armed, "Switch is not armed");
+  assert(blockTimeGte(deadline), "Owner is still within the heartbeat interval");
+  state = SwitchState.triggered;
+  claimableAt = (deadline + gracePeriod) as Uint<64>;
+}
+
+// The beneficiary proves, in zero knowledge, that they know the secret key and
+// salt behind `beneficiaryCommitment`. Their public key is revealed and they
+// become the owner of the (now finalised) switch.
+export circuit claim(): [] {
+  assert(state == SwitchState.triggered, "Switch has not been triggered");
+  assert(blockTimeGte(claimableAt), "Grace period still running");
+  const pk = publicKey(localSecretKey());
+  assert(commitBeneficiary(pk, beneficiarySalt()) == beneficiaryCommitment,
+         "Caller is not the committed beneficiary"
+         );
+  state = SwitchState.claimed;
+  heir = some<Bytes<32>>(disclose(pk));
+  owner = disclose(pk);
+}
